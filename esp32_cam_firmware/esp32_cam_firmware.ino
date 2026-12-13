@@ -35,6 +35,7 @@
 #include <HTTPClient.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include "esp_system.h"   // esp_reset_reason(), esp_random()
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 
@@ -64,9 +65,24 @@
 // ==============================================================================
 // 2. Default Configuration & Persistent Settings
 // ==============================================================================
-const char* DEFAULT_SSID         = "PTCL-BB";
-const char* DEFAULT_PASS         = "81846a94";
-const char* DEFAULT_SERVER_HOST  = "192.168.10.25";
+// Wi-Fi, backend IP, device token and hotspot password live in secrets.h (not in git).
+// First time: copy secrets.example.h to secrets.h and fill it in.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "secrets.h missing: copy secrets.example.h to secrets.h and fill in your values."
+#endif
+#if !defined(SECRET_HUB_USER) || !defined(SECRET_HUB_PASS)
+#error "secrets.h needs SECRET_HUB_USER and SECRET_HUB_PASS (see secrets.example.h)."
+#endif
+
+const char* DEFAULT_SSID         = SECRET_WIFI_SSID;
+const char* DEFAULT_PASS         = SECRET_WIFI_PASS;
+const char* DEFAULT_SERVER_HOST  = SECRET_SERVER_HOST;
+const char* DEVICE_TOKEN         = SECRET_DEVICE_TOKEN;  // sent as X-Device-Token
+const char* AP_PASS              = SECRET_AP_PASS;
+const char* HUB_USER             = SECRET_HUB_USER;      // web hub login
+const char* HUB_PASS             = SECRET_HUB_PASS;
 const int   DEFAULT_SERVER_PORT  = 8000;
 const char* DEFAULT_UPLOAD_PATH  = "/api/v1/glasses/capture";
 
@@ -94,6 +110,20 @@ volatile bool isProcessing = false;
 unsigned long lastButtonPress = 0;
 const unsigned long DEBOUNCE_MS = 300;
 
+// Hardware health (shown on the hub page)
+bool          cameraOk          = false;
+String        cameraMode        = "not started";
+int           buttonPressCount  = 0;
+int           lastUploadCode    = 0;        // 0 = nothing sent yet; <0 = HTTPClient error
+String        lastUploadMsg     = "No upload yet";
+unsigned long lastUploadAt      = 0;        // millis()
+int           lastHeartbeatCode = 0;
+String        lastHeartbeatMsg  = "Not checked yet";
+
+// Random per boot; the settings form must send it back, so another web page can't
+// change the backend IP through the user's logged-in browser (CSRF).
+String formKey;
+
 // ==============================================================================
 // 3. Helper Functions
 // ==============================================================================
@@ -108,6 +138,92 @@ void blinkLed(int times, int delayMs) {
     digitalWrite(FLASH_LED_PIN, LOW);   // Flash LED OFF
     if (i < times - 1) delay(delayMs);
   }
+}
+
+// Web hub login. Returns false (and asks the browser for the password) if not logged in.
+bool requireAuth() {
+  if (!server.authenticate(HUB_USER, HUB_PASS)) {
+    server.requestAuthentication(BASIC_AUTH, "AI Vision Glasses", "Login required");
+    return false;
+  }
+  return true;
+}
+
+// For values put inside HTML (e.g. the saved backend host)
+String htmlEscape(const String& s) {
+  String out;
+  out.reserve(s.length());
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
+}
+
+// Human-readable result of an HTTP call to the backend
+String describeHttp(int code) {
+  if (code >= 200 && code < 300) return "OK (HTTP " + String(code) + ")";
+  if (code == 401) return "Rejected: device token wrong or missing (HTTP 401)";
+  if (code > 0)    return "Server error (HTTP " + String(code) + ")";
+  if (code == HTTPC_ERROR_CONNECTION_REFUSED) return "Connection refused - is the backend running? Is the IP right?";
+  if (code == HTTPC_ERROR_READ_TIMEOUT)       return "Timeout - backend too slow or unreachable";
+  return "Failed: " + HTTPClient::errorToString(code);
+}
+
+String formatAgo(unsigned long ms) {
+  unsigned long s = (millis() - ms) / 1000;
+  if (s < 60)   return String(s) + " s ago";
+  if (s < 3600) return String(s / 60) + " min ago";
+  return String(s / 3600) + " h " + String((s % 3600) / 60) + " min ago";
+}
+
+String formatUptime() {
+  unsigned long s = millis() / 1000;
+  return String(s / 3600) + " h " + String((s % 3600) / 60) + " min " + String(s % 60) + " s";
+}
+
+// Why the board last restarted: crashes, watchdog resets and brownouts show up here
+String resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "Power on (normal)";
+    case ESP_RST_SW:       return "Software restart";
+    case ESP_RST_PANIC:    return "CRASH (panic) - check Serial Monitor";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "Watchdog reset (firmware hung)";
+    case ESP_RST_BROWNOUT: return "Brownout - power supply too weak";
+    case ESP_RST_EXT:      return "Reset button";
+    default:               return "Other (" + String((int)esp_reset_reason()) + ")";
+  }
+}
+
+// Pings the backend; used on boot and by the hub's "Test backend" button
+void sendHeartbeat() {
+  if (WiFi.status() != WL_CONNECTED) {
+    lastHeartbeatCode = 0;
+    lastHeartbeatMsg = "Not on Wi-Fi (hotspot mode or disconnected)";
+    return;
+  }
+  if (currentServerHost.length() == 0) {
+    lastHeartbeatCode = 0;
+    lastHeartbeatMsg = "No backend IP set";
+    return;
+  }
+  HTTPClient httpHeartbeat;
+  String heartbeatUrl = "http://" + currentServerHost + ":" + String(currentServerPort) +
+                        "/api/v1/glasses/heartbeat?ip=" + WiFi.localIP().toString();
+  httpHeartbeat.begin(heartbeatUrl);
+  httpHeartbeat.setTimeout(3000);
+  if (strlen(DEVICE_TOKEN) > 0) httpHeartbeat.addHeader("X-Device-Token", DEVICE_TOKEN);
+  lastHeartbeatCode = httpHeartbeat.GET();
+  lastHeartbeatMsg = describeHttp(lastHeartbeatCode);
+  httpHeartbeat.end();
+  Serial.printf("  [Heartbeat] %s\n", lastHeartbeatMsg.c_str());
 }
 
 void loadSettings() {
@@ -175,8 +291,10 @@ bool initCamera() {
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
     Serial.printf("[Camera] Init failed: 0x%x\n", err);
+    cameraMode = "Init failed (error 0x" + String(err, HEX) + ") - check the camera ribbon cable";
     return false;
   }
+  cameraMode = psramFound() ? "UXGA 1600x1200" : "SVGA 800x600 (no PSRAM)";
 
   sensor_t* s = esp_camera_sensor_get();
   if (s != NULL) {
@@ -194,10 +312,16 @@ bool initCamera() {
 // 5. Image Capture & Local Cache
 // ==============================================================================
 bool performCapture() {
+  if (!cameraOk) {
+    Serial.println("[Capture] Camera is not working - see the hub's Hardware Health.");
+    blinkLed(3, 100);
+    return false;
+  }
   digitalWrite(STATUS_LED_PIN, LOW); // LED ON
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("[Capture] Failed to grab frame from OV2640!");
+    cameraMode = "Frame grab FAILED on last capture";
     digitalWrite(STATUS_LED_PIN, HIGH);
     return false;
   }
@@ -235,29 +359,36 @@ bool performCapture() {
     http.setTimeout(10000); // 10-second timeout (was 4s - too short for YOLO processing)
     http.addHeader("Content-Type", "image/jpeg");
     http.addHeader("X-Device-Source", "esp32_cam");
+    if (strlen(DEVICE_TOKEN) > 0) http.addHeader("X-Device-Token", DEVICE_TOKEN);
 
     int code = http.POST(fb->buf, fb->len);
-    if (code > 0) {
+    lastUploadCode = code;
+    lastUploadMsg = describeHttp(code);
+    lastUploadAt = millis();
+    if (code >= 200 && code < 300) {
       Serial.printf("[Upload] SUCCESS! HTTP Code: %d\n", code);
       blinkLed(2, 80); // 2 fast blinks = upload success!
-    } else if (code == -1) {
-      Serial.println("[Upload] Connection refused - is the backend server running?");
+    } else {
+      Serial.printf("[Upload] %s\n", lastUploadMsg.c_str());
       Serial.printf("[Upload] Target was: %s\n", serverUrl.c_str());
       Serial.println("[Upload] Photo safely saved on glasses web server - view at http://" + WiFi.localIP().toString() + "/");
-      blinkLed(1, 300);
-    } else {
-      Serial.printf("[Upload] Server error (HTTP %d). Photo saved locally.\n", code);
       blinkLed(1, 300);
     }
     http.end();
   } else if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[Upload] Wi-Fi disconnected! Reconnecting...");
+    lastUploadCode = -1000;
+    lastUploadMsg = "Not sent: Wi-Fi disconnected (or hotspot mode)";
+    lastUploadAt = millis();
     WiFi.reconnect();
     delay(3000);
     Serial.println("[Upload] Photo saved locally. It will show on glasses web server.");
     blinkLed(1, 200);
   } else {
     Serial.println("[Upload] No backend host configured.");
+    lastUploadCode = -1001;
+    lastUploadMsg = "Not sent: no backend IP set";
+    lastUploadAt = millis();
     Serial.println("[Upload] Open http://" + WiFi.localIP().toString() + "/ to set your PC's IP address.");
     blinkLed(1, 200);
   }
@@ -270,7 +401,73 @@ bool performCapture() {
 // ==============================================================================
 // 6. Embedded Web Server Handlers (Port 80)
 // ==============================================================================
+// Every page except /status needs the hub login (SECRET_HUB_USER / SECRET_HUB_PASS):
+// /latest.jpg is the ORIGINAL photo - the privacy blur only happens on the backend.
+
+String healthRow(bool ok, bool info, const String& label, const String& value) {
+  String icon = info ? "ℹ️" : (ok ? "✅" : "❌");
+  return "<tr><td>" + icon + "</td><td><b>" + label + "</b></td><td>" + value + "</td></tr>";
+}
+
+String buildHealthSection() {
+  bool onWifi = WiFi.status() == WL_CONNECTED;
+  String h = "<div class='info'><b style='color:#38bdf8;'>🩺 Hardware Health</b>";
+  h += "<table class='health'>";
+
+  h += healthRow(cameraOk, false, "Camera", htmlEscape(cameraMode));
+
+  if (psramFound()) {
+    h += healthRow(true, false, "PSRAM",
+                   "Found (" + String(ESP.getPsramSize() / 1024) + " KB, " +
+                   String(ESP.getFreePsram() / 1024) + " KB free)");
+  } else {
+    h += healthRow(false, false, "PSRAM", "Not found - photos are low resolution");
+  }
+
+  if (onWifi) {
+    int rssi = WiFi.RSSI();
+    String quality = rssi >= -60 ? "Good" : (rssi >= -70 ? "OK" : "WEAK - uploads may fail");
+    h += healthRow(rssi >= -70, false, "Wi-Fi",
+                   htmlEscape(WiFi.SSID()) + ", signal " + String(rssi) + " dBm (" + quality + ")");
+  } else {
+    h += healthRow(false, false, "Wi-Fi", "Not connected to the router (hotspot mode)");
+  }
+
+  if (buttonPressCount == 0) {
+    h += healthRow(false, true, "Button IO14", "Not pressed since boot - press it, then Refresh");
+  } else {
+    h += healthRow(true, false, "Button IO14",
+                   "Last press " + formatAgo(lastButtonPress) + " (" + String(buttonPressCount) + " presses)");
+  }
+
+  String target = htmlEscape(currentServerHost) + ":" + String(currentServerPort);
+  bool hbOk = lastHeartbeatCode >= 200 && lastHeartbeatCode < 300;
+  h += healthRow(hbOk, lastHeartbeatCode == 0 && onWifi && currentServerHost.length() > 0,
+                 "Backend", htmlEscape(lastHeartbeatMsg) + "<br><small>" + target + "</small>");
+
+  if (lastUploadAt == 0) {
+    h += healthRow(false, true, "Last upload", "No photo sent yet");
+  } else {
+    bool upOk = lastUploadCode >= 200 && lastUploadCode < 300;
+    h += healthRow(upOk, false, "Last upload", htmlEscape(lastUploadMsg) + " (" + formatAgo(lastUploadAt) + ")");
+  }
+
+  h += healthRow(true, true, "Uptime", formatUptime());
+  h += healthRow(true, true, "Free memory", String(ESP.getFreeHeap() / 1024) + " KB");
+  esp_reset_reason_t rr = esp_reset_reason();
+  bool badReset = rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT ||
+                  rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT;
+  h += healthRow(!badReset, !badReset, "Last reboot", resetReasonText());
+
+  h += "</table>";
+  h += "<a href='/' class='btn btn-sec'>🔄 Refresh</a>";
+  h += "<a href='/check-backend?k=" + formKey + "' class='btn btn-sec'>📡 Test backend</a>";
+  h += "</div>";
+  return h;
+}
+
 void handleRoot() {
+  if (!requireAuth()) return;
   String ip = (WiFi.getMode() & WIFI_AP) ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
 
   String html = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
@@ -289,11 +486,22 @@ void handleRoot() {
   html += ".btn-sec:hover { background: #475569; }";
   html += ".info { font-size: 13px; color: #94a3b8; text-align: left; margin-top: 16px; background: #0b1120; padding: 12px; border-radius: 8px; }";
   html += "input[type='text'], input[type='number'] { width: calc(100% - 20px); padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: white; margin-top: 4px; margin-bottom: 12px; }";
+  html += ".health { width: 100%; border-collapse: collapse; margin: 10px 0; }";
+  html += ".health td { padding: 6px 4px; border-bottom: 1px solid #1e293b; vertical-align: top; color: #cbd5e1; }";
+  html += ".health td:first-child { width: 24px; }";
+  html += ".health td:nth-child(2) { width: 100px; white-space: nowrap; }";
+  html += ".health small { color: #64748b; }";
   html += "</style></head><body>";
 
   html += "<div class='card'>";
   html += "<h1>👓 AI Vision Glasses</h1>";
-  html += "<div class='badge'>● Camera Online (" + ip + ")</div>";
+  if (cameraOk) {
+    html += "<div class='badge'>● Camera Online (" + ip + ")</div>";
+  } else {
+    html += "<div class='badge' style='background:#b91c1c;'>● Camera NOT working (" + ip + ")</div>";
+  }
+
+  html += buildHealthSection();
 
   html += "<div class='img-box'>";
   if (latestImageLen > 0) {
@@ -303,7 +511,7 @@ void handleRoot() {
   }
   html += "</div>";
 
-  html += "<a href='/trigger-capture' class='btn'>📸 Capture Slide Now</a>";
+  html += "<a href='/trigger-capture?k=" + formKey + "' class='btn'>📸 Capture Slide Now</a>";
   if (latestImageLen > 0) {
     html += "<a href='/latest.jpg' target='_blank' class='btn btn-sec'>Open Full Image ↗</a>";
   }
@@ -312,14 +520,15 @@ void handleRoot() {
   html += "<b>Total Captures:</b> " + String(totalCapturesCount) + "<br>";
   html += "<b>Last Capture:</b> " + latestCaptureTime + " (" + String(latestImageLen / 1024) + " KB)<br>";
   html += "<b>Physical Button:</b> GPIO 14 (IO14)<br>";
-  html += "<b>Backend Target:</b> http://" + currentServerHost + ":" + String(currentServerPort) + "<br>";
+  html += "<b>Backend Target:</b> http://" + htmlEscape(currentServerHost) + ":" + String(currentServerPort) + "<br>";
   html += "</div>";
 
   html += "<div class='info' style='margin-top:14px;'>";
   html += "<b style='color:#38bdf8;'>⚙️ Change Backend PC IP (No Reflashing Needed!):</b><br><br>";
   html += "<form method='POST' action='/save-settings'>";
+  html += "<input type='hidden' name='k' value='" + formKey + "'>";
   html += "<label>Computer Local IP Address:</label><br>";
-  html += "<input type='text' name='host' value='" + currentServerHost + "'><br>";
+  html += "<input type='text' name='host' value='" + htmlEscape(currentServerHost) + "'><br>";
   html += "<label>FastAPI Port:</label><br>";
   html += "<input type='number' name='port' value='" + String(currentServerPort) + "'><br>";
   html += "<input type='submit' class='btn' value='💾 Save Backend IP' style='width:100%; margin:0;'>";
@@ -330,58 +539,95 @@ void handleRoot() {
   server.send(200, "text/html", html);
 }
 
-void handleLatestImage() {
+// The hub's own buttons carry ?k=<formKey>; a link on some other web page can't know it.
+bool formKeyOk() {
+  return server.hasArg("k") && server.arg("k") == formKey;
+}
+
+void redirectHome() {
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void sendLatestImage() {
   if (latestImageBuf && latestImageLen > 0) {
     server.sendHeader("Content-Disposition", "inline; filename=slide.jpg");
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.sendHeader("Cache-Control", "no-store");
     server.send_P(200, "image/jpeg", (const char*)latestImageBuf, latestImageLen);
   } else {
     server.send(404, "text/plain", "No image captured yet. Press the push button or call /capture.");
   }
 }
 
-void handleTriggerCapture() {
+void handleLatestImage() {
+  if (!requireAuth()) return;
+  sendLatestImage();
+}
+
+void runCapture() {
   if (!isProcessing) {
     isProcessing = true;
     performCapture();
     isProcessing = false;
   }
-  // Redirect back to home page to see the new image
-  server.sendHeader("Location", "/");
-  server.send(303);
+}
+
+void handleTriggerCapture() {
+  if (!requireAuth()) return;
+  if (!formKeyOk()) { server.send(403, "text/plain", "Use the button on the hub page."); return; }
+  runCapture();
+  redirectHome();  // back to the hub to see the new image and upload result
 }
 
 void handleDirectCaptureJpg() {
-  if (!isProcessing) {
-    isProcessing = true;
-    performCapture();
-    isProcessing = false;
+  // typed by hand in the browser (http://<glasses-ip>/capture), so login is enough
+  if (!requireAuth()) return;
+  runCapture();
+  sendLatestImage();
+}
+
+void handleCheckBackend() {
+  if (!requireAuth()) return;
+  if (!formKeyOk()) { server.send(403, "text/plain", "Use the button on the hub page."); return; }
+  sendHeartbeat();
+  redirectHome();
+}
+
+// Host: an IP address or a plain hostname, nothing that could break the URL
+bool validHost(const String& h) {
+  if (h.length() == 0 || h.length() > 63) return false;
+  for (size_t i = 0; i < h.length(); i++) {
+    char c = h[i];
+    if (!isalnum(c) && c != '.' && c != '-') return false;
   }
-  handleLatestImage();
+  return true;
 }
 
 void handleSaveSettings() {
-  if (server.hasArg("host")) {
-    String newHost = server.arg("host");
-    int newPort = server.hasArg("port") ? server.arg("port").toInt() : DEFAULT_SERVER_PORT;
-    if (newHost.length() > 0) {
-      saveSettings(newHost, newPort);
-    }
+  if (!requireAuth()) return;
+  if (!formKeyOk()) { server.send(403, "text/plain", "Use the form on the hub page."); return; }
+  String newHost = server.arg("host");
+  newHost.trim();
+  int newPort = server.hasArg("port") ? server.arg("port").toInt() : DEFAULT_SERVER_PORT;
+  if (!validHost(newHost) || newPort < 1 || newPort > 65535) {
+    server.send(400, "text/plain", "Invalid IP/host or port.");
+    return;
   }
-  server.sendHeader("Location", "/");
-  server.send(303);
+  saveSettings(newHost, newPort);
+  sendHeartbeat();  // the hub then shows right away whether the new backend answers
+  redirectHome();
 }
 
+// Open on purpose: the backend's /api/v1/glasses/status pings this to show
+// "Glasses Connected" in the app. Only harmless fields - no backend address.
 void handleStatus() {
   String json = "{";
   json += "\"status\":\"ready\",";
+  json += "\"camera_ok\":" + String(cameraOk ? "true" : "false") + ",";
   json += "\"total_captures\":" + String(totalCapturesCount) + ",";
   json += "\"latest_size_bytes\":" + String(latestImageLen) + ",";
-  json += "\"backend_host\":\"" + currentServerHost + "\",";
-  json += "\"backend_port\":" + String(currentServerPort) + ",";
   json += "\"ip\":\"" + WiFi.localIP().toString() + "\"";
   json += "}";
-  server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
 }
 
@@ -414,25 +660,17 @@ void setupWiFi() {
     blinkLed(3, 80);
 
     // Announce IP heartbeat to backend so Flutter app immediately recognizes glasses connection
-    if (currentServerHost.length() > 0) {
-      HTTPClient httpHeartbeat;
-      String heartbeatUrl = "http://" + currentServerHost + ":" + String(currentServerPort) + "/api/v1/glasses/heartbeat?ip=" + WiFi.localIP().toString();
-      httpHeartbeat.begin(heartbeatUrl);
-      httpHeartbeat.setTimeout(3000);
-      int code = httpHeartbeat.GET();
-      Serial.printf("  [Heartbeat] Registered with backend (code: %d)\n", code);
-      httpHeartbeat.end();
-    }
+    sendHeartbeat();  // result also shows on the hub's Hardware Health
   } else {
     // Wi-Fi connection failed -> Start Access Point Hotspot Mode!
     Serial.println("\n[WiFi] Could not connect to router.");
     Serial.println("[WiFi] Starting Fallback Hotspot: 'AI-Vision-Glasses'...");
     WiFi.mode(WIFI_AP);
-    WiFi.softAP("AI-Vision-Glasses", "12345678");
+    WiFi.softAP("AI-Vision-Glasses", AP_PASS);
     Serial.println("==================================================");
     Serial.println("  Hotspot Active! Connect your phone/laptop to:");
     Serial.println("  SSID:     AI-Vision-Glasses");
-    Serial.println("  Password: 12345678");
+    Serial.println("  Password: (SECRET_AP_PASS in secrets.h)");
     Serial.printf("  Web URL:  http://%s/\n", WiFi.softAPIP().toString().c_str());
     Serial.println("==================================================");
     blinkLed(5, 50);
@@ -449,6 +687,7 @@ void setupWiFi() {
   server.on("/capture", HTTP_GET, handleDirectCaptureJpg);
   server.on("/trigger-capture", HTTP_GET, handleTriggerCapture);
   server.on("/save-settings", HTTP_POST, handleSaveSettings);
+  server.on("/check-backend", HTTP_GET, handleCheckBackend);
   server.on("/status", HTTP_GET, handleStatus);
   server.begin();
   Serial.println("[WebServer] Server listening on port 80.");
@@ -475,9 +714,14 @@ void setup() {
   digitalWrite(STATUS_LED_PIN, HIGH);
   digitalWrite(FLASH_LED_PIN, LOW);
 
-  if (!initCamera()) {
-    Serial.println("[Setup] Fatal: Camera hardware failed to start!");
-    while (true) { blinkLed(1, 1000); }
+  formKey = String(esp_random(), HEX) + String(esp_random(), HEX);
+
+  // A dead camera no longer stops the board: Wi-Fi and the hub still start, so the
+  // Hardware Health section can show the camera error instead of the board just blinking.
+  cameraOk = initCamera();
+  if (!cameraOk) {
+    Serial.println("[Setup] Camera hardware failed to start! See Hardware Health on the hub.");
+    blinkLed(6, 150);
   }
 
   setupWiFi();
@@ -493,6 +737,7 @@ void loop() {
     unsigned long now = millis();
     if (now - lastButtonPress > DEBOUNCE_MS) {
       lastButtonPress = now;
+      buttonPressCount++;
       isProcessing = true;
       Serial.println("\n--------------------------------------------------");
       Serial.println("[Button] Push button pressed! Capturing slide...");

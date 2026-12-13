@@ -11,6 +11,7 @@
 Image_input_pipeline/.env
 audio_input_pipeline/.env
 !.env.example
+esp32_cam_firmware/secrets.h
 
 # ------------------------------------------------------------------------------
 # 2. Python Bytecode, Caches & Virtual Environments
@@ -48,6 +49,8 @@ venv.bak/
 # 3. Vision & Audio Local Runtime Data & Snapshots
 # ------------------------------------------------------------------------------
 audio_input_pipeline/data/
+# recorded lecture audio (private): written to <repo>/data/audio when the server runs
+/data/
 audio_input_pipeline/static/snapshots/
 Image_input_pipeline/runs/
 runs/

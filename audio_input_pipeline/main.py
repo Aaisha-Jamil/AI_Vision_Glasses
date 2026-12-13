@@ -13,7 +13,11 @@ from dotenv import load_dotenv
 load_dotenv()  # before project imports: modules read their settings at import time
 
 import asyncio
+import hmac
+import html as html_lib
+import ipaddress
 import logging
+import os
 import sys
 import time
 import uuid
@@ -31,7 +35,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -94,11 +98,9 @@ class ConnectionManager:
         self.clients.pop(ws, None)
 
     def _receives(self, client_user: str | None, message: dict) -> bool:
-        # Hardware device events (glasses/ESP32) broadcast to ALL authenticated clients
-        # so images always appear in the Flutter studio regardless of session ownership.
-        msg_type = message.get("type", "")
-        if msg_type in ("glasses_snapshot", "snapshot_captured", "ocr_ready"):
-            return True
+        # Every event - snapshots and OCR text included - goes only to the owner of its
+        # session. Glasses captures belong to the session that is recording, so they
+        # still reach that user's studio; board photos are private to their owner.
         if client_user is None:
             return not AUTH_REQUIRED
         owner = self.owners.get(message.get("session_id"))
@@ -189,7 +191,14 @@ app.include_router(feedback_router)
 
 # Flutter web (flutter run -d chrome) is served from another port, so the browser
 # needs CORS for the REST calls. Mobile builds don't need it.
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# Allowed: localhost and private-LAN addresses on any port (the dev server picks a
+# random port), plus the exact origins in CORS_ORIGINS (comma-separated) for a
+# deployed web build, e.g. CORS_ORIGINS=https://notes.example.edu
+_LOCAL_ORIGIN_RE = (r"^https?://(localhost|127\.0\.0\.1|\[::1\]|10(\.\d{1,3}){3}"
+                    r"|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d{1,5})?$")
+_CORS_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_CORS_ORIGINS, allow_origin_regex=_LOCAL_ORIGIN_RE,
+                   allow_methods=["*"], allow_headers=["*"])
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -584,6 +593,48 @@ _latest_glasses_capture: dict | None = None
 _last_glasses_ip: str | None = None
 _last_glasses_seen: float = 0.0
 
+# Shared secret between the backend and the ESP32-CAM (the firmware sends it as the
+# X-Device-Token header; see esp32_cam_firmware/secrets.example.h).
+# Set:   capture/heartbeat need the header; the capture monitor pages need the header
+#        or ?token=... (browser).
+# Unset: capture/heartbeat stay open (old firmware keeps working), the monitor pages
+#        work only with AUTH_REQUIRED=false (local testing).
+GLASSES_DEVICE_TOKEN = os.getenv("GLASSES_DEVICE_TOKEN", "").strip()
+if not GLASSES_DEVICE_TOKEN:
+    log.warning("GLASSES_DEVICE_TOKEN not set: anyone on the network can POST glasses "
+                "captures. Set it in .env and in the firmware's secrets.h.")
+
+
+def _device_token_ok(request: Request, allow_query: bool = False) -> bool:
+    sent = request.headers.get("x-device-token") or ""
+    if not sent and allow_query:
+        sent = request.query_params.get("token") or ""
+    return bool(sent) and hmac.compare_digest(sent.encode(), GLASSES_DEVICE_TOKEN.encode())
+
+
+def _require_glasses_device(request: Request) -> None:
+    """For the endpoints the glasses call (capture, heartbeat)."""
+    if GLASSES_DEVICE_TOKEN and not _device_token_ok(request):
+        raise HTTPException(401, "Missing or wrong X-Device-Token.")
+
+
+def _require_glasses_viewer(request: Request) -> None:
+    """For the pages that show every glasses capture (all users, unfiltered)."""
+    if GLASSES_DEVICE_TOKEN:
+        if not _device_token_ok(request, allow_query=True):
+            raise HTTPException(401, "Add ?token=<GLASSES_DEVICE_TOKEN> to view captures.")
+    elif AUTH_REQUIRED:
+        raise HTTPException(403, "Set GLASSES_DEVICE_TOKEN in .env to use this page.")
+
+
+def _is_lan_host(host: str) -> bool:
+    """Only private/link-local addresses may be probed (the server sends a request there)."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_link_local
+
 
 def _get_most_recent_snapshot() -> dict | None:
     """Returns the latest glasses capture, or the latest saved snapshot from disk."""
@@ -610,12 +661,13 @@ def _get_most_recent_snapshot() -> dict | None:
 
 
 @app.get("/api/v1/glasses/recent-captures")
-async def glasses_recent_captures(limit: int = 20):
+async def glasses_recent_captures(request: Request, limit: int = 20):
     """
     Returns the last N glasses captures as JSON so Flutter can load them
     on startup without needing to have been connected via WebSocket at capture time.
     Each item includes snapshot_id, image_url, extracted_text, timestamp.
     """
+    _require_glasses_viewer(request)
     try:
         files = sorted(
             SNAPSHOTS_DIR.glob("snap_glasses_*.jpg"),
@@ -651,6 +703,7 @@ async def glasses_capture_status(request: Request, format: str | None = None):
     - In Browser: Displays the captured slide photo, YOLOv8 privacy blur, and extracted OCR text.
     - As JSON: Returns system status and latest capture metadata.
     """
+    _require_glasses_viewer(request)
     wants_json = format == "json" or "application/json" in request.headers.get("accept", "")
     recent = _get_most_recent_snapshot()
 
@@ -666,11 +719,13 @@ async def glasses_capture_status(request: Request, format: str | None = None):
 
     # Render interactive live preview HTML page for browser
     if recent:
-        img_src = recent.get("image_url") or ""
-        ocr_text = recent.get("extracted_text") or "OCR processing…"
-        snap_id = recent.get("snapshot_id") or ""
-        ts = recent.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S")
-        people = recent.get("people_detected", 0)
+        # OCR text comes from whatever is written on the board: escape everything
+        esc = lambda v: html_lib.escape(str(v), quote=True)  # noqa: E731
+        img_src = esc(recent.get("image_url") or "")
+        ocr_text = esc(recent.get("extracted_text") or "OCR processing…")
+        snap_id = esc(recent.get("snapshot_id") or "")
+        ts = esc(recent.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S"))
+        people = esc(recent.get("people_detected", 0))
         content_html = f"""
         <div class="card">
             <div class="header">
@@ -749,8 +804,9 @@ async def glasses_capture_status(request: Request, format: str | None = None):
 
 
 @app.get("/api/v1/glasses/latest-image")
-async def get_latest_glasses_image():
+async def get_latest_glasses_image(request: Request):
     """Returns the actual JPEG image file of the latest capture."""
+    _require_glasses_viewer(request)
     recent = _get_most_recent_snapshot()
     if recent and recent.get("image_url"):
         local_rel = recent["image_url"].replace("/static/snapshots/", "")
@@ -774,6 +830,7 @@ async def glasses_capture_endpoint(
     Applies YOLOv8 privacy blurring, slide enhancement, EasyOCR text extraction,
     and broadcasts the live snapshot event with extracted text to Flutter clients.
     """
+    _require_glasses_device(request)
     # 1. Read binary image data (from raw body or multipart file)
     if file is not None:
         contents = await file.read()
@@ -804,6 +861,7 @@ async def glasses_capture_endpoint(
     if not target_session_id:
         target_session_id = f"sess_glasses_{uuid.uuid4().hex[:8]}"
         await asyncio.to_thread(db.create_session_if_missing, target_session_id, "Glasses Lecture Session", owner_id)
+        manager.owners[target_session_id] = owner_id
 
     snapshot_id = f"snap_glasses_{uuid.uuid4().hex[:8]}"
 
@@ -872,8 +930,11 @@ async def glasses_heartbeat(request: Request, ip: str | None = None):
     """
     Heartbeat endpoint for ESP32-CAM glasses to register their IP on boot/periodically.
     """
+    _require_glasses_device(request)
     global _last_glasses_ip, _last_glasses_seen
     client_ip = ip or (request.client.host if request.client else None)
+    if client_ip and not _is_lan_host(client_ip):
+        raise HTTPException(400, "ip must be a private LAN address.")
     if client_ip:
         _last_glasses_ip = client_ip
     _last_glasses_seen = time.time()
@@ -906,6 +967,8 @@ async def get_glasses_status(ip: str | None = None):
     3. Recent capture received within the last 10 minutes.
     """
     usb_port = _detect_usb_glasses()
+    if ip and not _is_lan_host(ip):
+        raise HTTPException(400, "ip must be a private LAN address.")
     target_ip = ip or _last_glasses_ip
     is_wifi_online = False
     details = {}
@@ -1283,20 +1346,58 @@ async def get_session_notes_endpoint(session_id: str, user: AuthenticatedUser | 
     raise HTTPException(404, f"No generated notes found for session '{session_id}'")
 
 
-@app.get("/api/v1/notes/{session_id}/docx")
-async def download_note_docx(session_id: str, user: AuthenticatedUser | None = CurrentUser):
-    """Downloads or streams the generated Word .docx document for a session."""
+async def _owned_note(session_id: str, user: AuthenticatedUser | None) -> dict:
+    """The generated_notes row of a session the user owns (404 otherwise)."""
+    if notes_generation is None:
+        raise HTTPException(500, "Notes generation module not available on server.")
     if user is not None:
         await _owned_session(session_id, user)
-    for d in [Path.home() / "Desktop", Path.home() / "Documents", ROOT_DIR / "generated_notes_docs"]:
-        candidate = d / f"{session_id}_notes.docx"
-        if candidate.exists():
-            return FileResponse(
-                path=candidate,
-                filename=f"{session_id}_notes.docx",
-                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-    raise HTTPException(404, f"DOCX file for session '{session_id}' not found.")
+    note = await asyncio.to_thread(notes_generation.get_note_by_session, session_id)
+    if not note:
+        raise HTTPException(404, f"No generated notes found for session '{session_id}'")
+    return note
+
+
+@app.delete("/api/v1/notes/by-id/{note_id}")
+async def delete_note_endpoint(note_id: str, user: AuthenticatedUser | None = CurrentUser):
+    """Deletes a generated note: its .docx in Storage first, then the DB row. Ownership
+    is checked on the note's own user_id (the session may already be gone - inputs are
+    deleted after 7 days, notes are kept)."""
+    if notes_generation is None:
+        raise HTTPException(500, "Notes generation module not available on server.")
+    note = await asyncio.to_thread(notes_generation.get_note_by_id, note_id)
+    if not note or (user is not None and note.get("user_id") != user.id):
+        raise HTTPException(404, "note not found")
+    if not await asyncio.to_thread(notes_generation.delete_note, note):
+        raise HTTPException(503, "Cloud storage unreachable - the note was NOT deleted. Try again later.")
+    return {"deleted": True, "note_id": note_id}
+
+
+@app.get("/api/v1/notes/{session_id}/docx-link")
+async def note_docx_link(session_id: str, user: AuthenticatedUser | None = CurrentUser):
+    """A short-lived signed download link for the session's .docx (Supabase Storage).
+    The app opens it in the browser; the bucket itself can stay private."""
+    note = await _owned_note(session_id, user)
+    url = await asyncio.to_thread(notes_generation.docx_download_link, note)
+    if not url:
+        raise HTTPException(503, "The .docx could not be prepared (cloud storage unreachable). Try again later.")
+    return {"url": url, "expires_in": notes_generation.SIGNED_URL_SECONDS}
+
+
+@app.get("/api/v1/notes/{session_id}/docx")
+async def download_note_docx(session_id: str, user: AuthenticatedUser | None = CurrentUser):
+    """Streams the session's .docx (from Storage, or rebuilt from the note's Markdown).
+    For API clients that send the Bearer token; the app uses /docx-link."""
+    note = await _owned_note(session_id, user)
+    data = await asyncio.to_thread(notes_generation.docx_bytes_for_note, note)
+    if not data:
+        raise HTTPException(404, f"DOCX file for session '{session_id}' not found.")
+    safe_name = "".join(c for c in session_id if c.isalnum() or c in "-_") or "lecture"
+    return Response(
+        content=data,
+        media_type=notes_generation.DOCX_MIME,
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_notes.docx"'},
+    )
 
 
 async def _ws_user(websocket: WebSocket) -> tuple[bool, AuthenticatedUser | None]:

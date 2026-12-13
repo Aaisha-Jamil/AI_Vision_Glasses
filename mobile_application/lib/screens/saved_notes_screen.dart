@@ -3,6 +3,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../data/demo_data.dart';
 import '../models/note.dart';
+import '../services/notes_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/ui_helpers.dart';
 
@@ -93,10 +94,10 @@ class _SavedNotesScreenState extends State<SavedNotesScreen> {
       confirmText: 'Delete',
     );
     if (!mounted || !confirmed) return;
-    await DemoData.deleteNote(note.id);
+    final error = await DemoData.deleteNote(note.id);
     refresh();
     if (mounted) {
-      showMessage(context, 'Note deleted from Supabase.');
+      showMessage(context, error ?? 'Note and its .docx deleted.');
     }
   }
 
@@ -251,18 +252,24 @@ Future<void> openNotePreview(BuildContext context, DemoNote note, {VoidCallback?
   );
 }
 
-/// Opens the note's .docx URL; the browser / phone downloads or opens it directly.
+/// Downloads the note's .docx: the backend checks that the note is the user's and
+/// returns a short-lived signed Storage link, which the browser / phone then opens.
 Future<void> downloadNoteDocx(BuildContext context, DemoNote note) async {
-  final url = note.docxUrl ?? '';
-  final uri = Uri.tryParse(url);
-  if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
-    showMessage(
-      context,
-      url.isEmpty
-          ? 'No .docx document is associated with this note.'
-          : 'This .docx was not uploaded to cloud storage, so it cannot be downloaded '
-              'on this device (it is on the server at: $url).',
-    );
+  if ((note.docxUrl ?? '').isEmpty) {
+    showMessage(context, 'No .docx document is associated with this note.');
+    return;
+  }
+  final sessionId = note.sessionId ?? '';
+  if (sessionId.isEmpty) {
+    showMessage(context, 'This note is not linked to a session, so its .docx cannot be found.');
+    return;
+  }
+  showMessage(context, 'Preparing the .docx download...');
+  final (url, error) = await NotesService().fetchDocxLink(sessionId);
+  if (!context.mounted) return;
+  final uri = url == null ? null : Uri.tryParse(url);
+  if (uri == null) {
+    showMessage(context, error ?? 'Could not get the download link.');
     return;
   }
   final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);

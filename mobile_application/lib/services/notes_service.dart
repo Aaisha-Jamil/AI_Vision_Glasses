@@ -72,8 +72,49 @@ class NotesService {
     return null;
   }
 
-  /// Returns the direct download URL for the generated .docx file on the backend server.
-  Uri getDocxDownloadUri(String sessionId) {
-    return _config.endpoint('/api/v1/notes/$sessionId/docx');
+  /// Deletes a generated note through the backend, which removes its .docx from
+  /// Storage as well as the database row. Returns null on success, else an error
+  /// message. `offline` is true when the backend could not be reached at all.
+  Future<({String? error, bool offline})> deleteNote(String noteId) async {
+    try {
+      final uri = _config.endpoint('/api/v1/notes/by-id/${Uri.encodeComponent(noteId)}');
+      final response = await http
+          .delete(uri, headers: await AuthSessionStore.authHeaders())
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode == 200) return (error: null, offline: false);
+      var detail = 'HTTP ${response.statusCode}';
+      try {
+        detail = (jsonDecode(response.body) as Map<String, dynamic>)['detail']?.toString() ?? detail;
+      } catch (_) {}
+      return (error: detail, offline: false);
+    } catch (_) {
+      return (error: 'Backend server offline or unreachable.', offline: true);
+    }
+  }
+
+  /// Asks the backend for a short-lived signed link to the session's .docx (Supabase
+  /// Storage). Returns (url, null) or (null, error message for the user).
+  /// A fresh link is requested on every download: links expire after a few minutes.
+  Future<(String?, String?)> fetchDocxLink(String sessionId) async {
+    try {
+      final uri = _config.endpoint('/api/v1/notes/${Uri.encodeComponent(sessionId)}/docx-link');
+      final response = await http
+          .get(uri, headers: await AuthSessionStore.authHeaders())
+          // the first download of a note whose upload failed rebuilds the .docx
+          .timeout(const Duration(seconds: 60));
+      if (response.statusCode == 200) {
+        final url = (jsonDecode(response.body) as Map<String, dynamic>)['url'] as String?;
+        if (url != null && url.isNotEmpty) return (url, null);
+      }
+      var detail = 'HTTP ${response.statusCode}';
+      try {
+        detail = (jsonDecode(response.body) as Map<String, dynamic>)['detail']?.toString() ?? detail;
+      } catch (_) {}
+      return (null, 'Could not get the download link: $detail');
+    } on TimeoutException {
+      return (null, 'The server took too long to prepare the .docx. Please try again.');
+    } catch (_) {
+      return (null, 'Backend server offline or unreachable. Check the server URL and Wi-Fi.');
+    }
   }
 }

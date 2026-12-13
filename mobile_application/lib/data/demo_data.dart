@@ -459,7 +459,11 @@ class DemoData {
         (res['message'] ?? 'Notes generation failed.').toString(),
       );
     }
-    final docxUrl = (res['docx_url'] as String?) ?? (res['docx_path'] as String?);
+    // Storage path of the .docx (downloaded via a signed link, see downloadNoteDocx);
+    // docx_url / docx_path only come from older backends.
+    final docxUrl = (res['docx_storage_path'] as String?) ??
+        (res['docx_url'] as String?) ??
+        (res['docx_path'] as String?);
     final backendNoteId = res['note_id'] as String?;
     final noteTitle = (res['title'] as String?)?.isNotEmpty == true
         ? res['title'] as String
@@ -592,17 +596,27 @@ class DemoData {
     return true;
   }
 
-  /// Deletes a note locally and permanently removes it from Supabase.
-  static Future<bool> deleteNote(int id) async {
+  /// Deletes a note permanently: through the backend, which also removes its .docx
+  /// from Storage. The note leaves the list only once it is really deleted.
+  /// Returns null on success, else a message for the user.
+  static Future<String?> deleteNote(int id) async {
     final index = notes.indexWhere((n) => n.id == id);
-    if (index != -1) {
-      final note = notes.removeAt(index);
-      refreshCount();
-      if (note.noteId != null && note.noteId!.isNotEmpty) {
-        return await SupabaseService().deleteGeneratedNote(note.noteId!);
+    if (index == -1) return 'Note not found.';
+    final note = notes[index];
+    final noteId = note.noteId ?? '';
+    if (noteId.isNotEmpty) {
+      var (:error, :offline) = await NotesService().deleteNote(noteId);
+      if (offline) {
+        // Backend down: delete the row directly so the user is not stuck. Only in this
+        // case the .docx is left behind in Storage (nothing points at it any more).
+        error = await SupabaseService().deleteGeneratedNote(noteId)
+            ? null
+            : 'Could not delete the note: backend and Supabase are unreachable.';
       }
-      return true;
+      if (error != null) return error;
     }
-    return false;
+    notes.removeWhere((n) => n.id == id);
+    refreshCount();
+    return null;
   }
 }

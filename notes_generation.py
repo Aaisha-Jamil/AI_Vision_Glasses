@@ -50,7 +50,9 @@ Integration Notes (read before wiring into main.py / lecture.py):
 
 import os
 import io
+import hashlib
 import json
+import re
 import uuid
 import time
 import urllib.request
@@ -190,17 +192,7 @@ def get_note_by_session(session_id: str) -> dict | None:
             return rows[0]
     except Exception:
         pass
-    if session_id in _local_generated_notes:
-        return _local_generated_notes[session_id]
-    for d in [Path.home() / "Desktop", Path.home() / "Documents", Path(__file__).resolve().parent / "generated_notes_docs"]:
-        candidate = d / f"{session_id}_notes.json"
-        if candidate.exists():
-            try:
-                with open(candidate, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-    return None
+    return _local_generated_notes.get(session_id)
 
 def _fetch_session_data(session_id: str, session_data: dict | None = None):
     """
@@ -1294,31 +1286,234 @@ def _render_inline(paragraph, text: str, override_color: str = None, is_header: 
                     run.font.color.rgb = RGBColor(r, g, b)
 
 # ---------------------------------------------------------------------------
-# Stage E: Supabase upload and 2-doc quota enforcement
+# Stage E: Supabase Storage (.docx) and 2-doc quota enforcement
 # ---------------------------------------------------------------------------
-def _upload_docx_to_supabase(docx_bytes: bytes, session_id: str, user_id: str) -> str | None:
-    """Uploads .docx bytes to Supabase Storage bucket 'lecture-notes'."""
+# The .docx lives ONLY in Supabase Storage (never on the server's disk).
+# generated_notes.docx_filepath stores the object path "<user_id>/<session_id>_notes.docx";
+# the app gets a short-lived signed link from GET /api/v1/notes/{session_id}/docx-link,
+# so the bucket can be private. Older rows hold a public URL or a local file path:
+# docx_storage_path() understands all three.
+NOTES_BUCKET = (os.getenv("NOTES_BUCKET", "") or "lecture-notes").strip()
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+SIGNED_URL_SECONDS = 300  # the app asks for a fresh link on every download
+
+
+def _markdown_fingerprint(markdown_text: str) -> str:
+    return hashlib.sha256((markdown_text or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _docx_object_path(user_id: str, session_id: str, markdown_text: str) -> str:
+    """The file name carries a fingerprint of the Markdown it was built from. The app
+    saves note edits straight to Supabase (the backend never hears about them), so on
+    download a different fingerprint means the stored .docx is stale -> rebuild."""
+    return f"{user_id}/{session_id}_{_markdown_fingerprint(markdown_text)}_notes.docx"
+
+
+def docx_storage_path(docx_filepath: str | None) -> str | None:
+    """Object path inside NOTES_BUCKET for a generated_notes.docx_filepath value.
+    New rows: the path itself. Old rows: a .../object/public/<bucket>/<path> URL (the
+    path is taken from it). Old local files (C:\\Users\\...\\Desktop\\x.docx): None."""
+    if not docx_filepath:
+        return None
+    value = docx_filepath.strip()
+    if value.startswith(("http://", "https://")):
+        marker = f"/{NOTES_BUCKET}/"
+        if "/storage/v1/object/" not in value or marker not in value:
+            return None
+        value = urllib.parse.unquote(value.split(marker, 1)[1].split("?", 1)[0])
+    elif value.startswith(("/", "\\")) or (len(value) > 1 and value[1] == ":") or "\\" in value:
+        return None  # a path on some computer's disk, not in Storage
+    parts = value.split("/")
+    if not value.endswith(".docx") or any(p in ("", ".", "..") for p in parts):
+        return None
+    return value
+
+
+def _storage_object_url(kind: str, path: str) -> str:
+    supa_url, _ = _get_supabase_config()
+    return f"{supa_url}/storage/v1/object/{kind}{NOTES_BUCKET}/{urllib.parse.quote(path)}"
+
+
+def _storage_headers(content_type: str | None = None) -> dict:
+    _, supa_key = _get_supabase_config()
+    headers = {"apikey": supa_key, "Authorization": f"Bearer {supa_key}"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    return headers
+
+
+def upload_docx(docx_bytes: bytes, path: str) -> bool:
+    """Uploads (or replaces) the .docx at `path` in NOTES_BUCKET. True on success."""
+    supa_url, supa_key = _get_supabase_config()
+    if not supa_url or not supa_key:
+        return False
+    headers = {**_storage_headers(DOCX_MIME), "x-upsert": "true"}
+    req = urllib.request.Request(_storage_object_url("", path), data=docx_bytes,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            print(f"[notes_generation] Uploaded .docx to Supabase Storage: {path}")
+            return True
+    except Exception as e:
+        print(f"[notes_generation] Supabase Storage upload failed: {e}")
+        return False
+
+
+def download_docx(path: str) -> bytes | None:
+    """The .docx bytes from Storage (works for private buckets: uses the secret key)."""
     supa_url, supa_key = _get_supabase_config()
     if not supa_url or not supa_key:
         return None
-
-    filename = f"{user_id}/{session_id}_notes.docx"
-    upload_url = f"{supa_url}/storage/v1/object/lecture-notes/{filename}"
-    headers = {
-        "apikey": supa_key,
-        "Authorization": f"Bearer {supa_key}",
-        "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "x-upsert": "true"
-    }
-    req = urllib.request.Request(upload_url, data=docx_bytes, headers=headers, method="POST")
+    req = urllib.request.Request(_storage_object_url("authenticated/", path), headers=_storage_headers())
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            public_url = f"{supa_url}/storage/v1/object/public/lecture-notes/{filename}"
-            print(f"[notes_generation] Uploaded .docx to Supabase Storage: {filename}")
-            return public_url
+            return resp.read()
     except Exception as e:
-        print(f"[notes_generation] Supabase Storage upload failed: {e}")
+        print(f"[notes_generation] Storage download failed ({path}): {e}")
         return None
+
+
+def signed_docx_url(path: str, download_name: str, expires_in: int = SIGNED_URL_SECONDS) -> str | None:
+    """A link that downloads the .docx for `expires_in` seconds, or None if the object
+    does not exist / Storage is unreachable."""
+    supa_url, supa_key = _get_supabase_config()
+    if not supa_url or not supa_key:
+        return None
+    body = json.dumps({"expiresIn": int(expires_in)}).encode("utf-8")
+    req = urllib.request.Request(_storage_object_url("sign/", path), data=body,
+                                 headers=_storage_headers("application/json"), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            signed = json.loads(resp.read().decode("utf-8")).get("signedURL") or ""
+    except Exception as e:
+        print(f"[notes_generation] Could not sign .docx link ({path}): {e}")
+        return None
+    if not signed:
+        return None
+    if not signed.startswith("/"):
+        signed = "/" + signed
+    sep = "&" if "?" in signed else "?"
+    return f"{supa_url}/storage/v1{signed}{sep}download={urllib.parse.quote(download_name)}"
+
+
+def delete_docx(path: str) -> bool:
+    supa_url, supa_key = _get_supabase_config()
+    if not supa_url or not supa_key:
+        return False
+    body = json.dumps({"prefixes": [path]}).encode("utf-8")
+    req = urllib.request.Request(f"{supa_url}/storage/v1/object/{NOTES_BUCKET}", data=body,
+                                 headers=_storage_headers("application/json"), method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            return True
+    except Exception as e:
+        print(f"[notes_generation] Storage delete warning ({path}): {e}")
+        return False
+
+
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
+
+
+def build_docx_from_markdown(markdown_text: str) -> bytes:
+    """Rebuilds the .docx from the note's Markdown (generated_notes.markdown_content,
+    which also holds the user's later edits). Used when the stored file is missing.
+    Images are fetched again, but only from this project's Supabase Storage - the
+    Markdown can be edited by the user, so other URLs are never requested."""
+    supa_url, _ = _get_supabase_config()
+    allowed = f"{supa_url}/storage/v1/object/" if supa_url else None
+    image_map = {}
+    for url in _MD_IMAGE_RE.findall(markdown_text or ""):
+        if allowed and url.startswith(allowed) and url not in image_map:
+            image_map[url] = _fetch_image_bytes_full(url)
+    return _build_docx(markdown_text or "", image_map).read()
+
+def _patch_note_docx_path(note_id: str, path: str) -> bool:
+    supa_url, supa_key = _get_supabase_config()
+    if not supa_url or not supa_key or not note_id:
+        return False
+    endpoint = f"{supa_url}/rest/v1/generated_notes?note_id=eq.{urllib.parse.quote(note_id)}"
+    headers = {**_supabase_headers(supa_key), "Prefer": "return=minimal"}
+    req = urllib.request.Request(endpoint, data=json.dumps({"docx_filepath": path}).encode("utf-8"),
+                                 headers=headers, method="PATCH")
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            return True
+    except Exception as e:
+        print(f"[notes_generation] Could not update docx_filepath ({note_id}): {e}")
+        return False
+
+
+def _current_docx_path(note: dict) -> str:
+    """Where the .docx for the note's CURRENT Markdown belongs in Storage."""
+    return _docx_object_path(note.get("user_id") or "default_user",
+                             note.get("session_id") or "note",
+                             note.get("markdown_content") or "")
+
+
+def docx_download_link(note: dict) -> str | None:
+    """Short-lived signed link to a .docx that matches the note's current Markdown.
+    Rebuilt from markdown_content and uploaded first when the stored file is missing
+    (failed upload, or an old row that only had a file on someone's Desktop) or stale
+    (the note was edited after the file was built); the outdated file is then deleted.
+    None if Storage can't be reached."""
+    markdown_text = note.get("markdown_content") or ""
+    stored = docx_storage_path(note.get("docx_filepath"))
+    current = _current_docx_path(note)
+    name = f"{note.get('session_id') or 'lecture'}_notes.docx"
+    if stored == current:
+        url = signed_docx_url(current, name)
+        if url:
+            return url
+    if not markdown_text.strip():
+        # nothing to rebuild from: hand out whatever file exists
+        return signed_docx_url(stored, name) if stored else None
+    reason = "missing" if stored == current else ("outdated (note was edited)" if stored else "not in Storage")
+    print(f"[notes_generation] .docx {reason} - rebuilding from Markdown: {current}")
+    if not upload_docx(build_docx_from_markdown(markdown_text), current):
+        return None
+    if note.get("docx_filepath") != current:
+        _patch_note_docx_path(note.get("note_id"), current)
+        note["docx_filepath"] = current
+    if stored and stored != current:
+        delete_docx(stored)  # the version built from the old Markdown
+    return signed_docx_url(current, name)
+
+
+def docx_bytes_for_note(note: dict) -> bytes | None:
+    """The .docx for the note's current Markdown: from Storage when the stored file is
+    up to date, otherwise rebuilt in memory."""
+    markdown_text = note.get("markdown_content") or ""
+    stored = docx_storage_path(note.get("docx_filepath"))
+    if stored and (stored == _current_docx_path(note) or not markdown_text.strip()):
+        data = download_docx(stored)
+        if data:
+            return data
+    return build_docx_from_markdown(markdown_text) if markdown_text.strip() else None
+
+
+def get_note_by_id(note_id: str) -> dict | None:
+    rows = _supabase_get("generated_notes", {"note_id": f"eq.{note_id}", "select": "*"})
+    if rows:
+        return rows[0]
+    return next((n for n in _local_generated_notes.values() if n.get("note_id") == note_id), None)
+
+
+def delete_note(note: dict) -> bool:
+    """Deletes the note's .docx from Storage, then its generated_notes row.
+    The row is kept if Storage can't be reached, so no file is left behind without
+    a row pointing at it (the user can simply try again). True when both are gone."""
+    paths = {p for p in (docx_storage_path(note.get("docx_filepath")), _current_docx_path(note)) if p}
+    supa_url, supa_key = _get_supabase_config()
+    if supa_url and supa_key:
+        for path in paths:
+            if not delete_docx(path):  # a path that does not exist still succeeds
+                return False
+    if not _supabase_delete("generated_notes", {"note_id": f"eq.{note.get('note_id')}"}) and supa_url:
+        return False
+    _local_generated_notes.pop(note.get("session_id"), None)
+    print(f"[notes_generation] Deleted note '{note.get('note_id')}' and its .docx ({', '.join(paths)}).")
+    return True
+
 
 def _enforce_2_doc_quota(user_id: str):
     """
@@ -1341,27 +1536,11 @@ def _enforce_2_doc_quota(user_id: str):
     to_delete = rows[:-2]  # Keep the 2 most recent (last 2), delete everything else
     for row in to_delete:
         note_id = row["note_id"]
-        docx_url = row.get("docx_filepath", "")
 
-        # 1. Delete from Supabase Storage
-        if docx_url and "lecture-notes/" in docx_url:
-            # Extract storage path from public URL
-            # URL format: {supabase_url}/storage/v1/object/public/lecture-notes/{path}
-            storage_path = docx_url.split("/object/public/lecture-notes/")[-1]
-            # Supabase Storage delete requires POST to /object/delete/{bucket} with JSON body
-            del_url = f"{supa_url}/storage/v1/object/delete/lecture-notes"
-            del_headers = {
-                "apikey": supa_key,
-                "Authorization": f"Bearer {supa_key}",
-                "Content-Type": "application/json",
-            }
-            del_body = json.dumps({"prefixes": [storage_path]}).encode("utf-8")
-            del_req = urllib.request.Request(del_url, data=del_body, headers=del_headers, method="POST")
-            try:
-                with urllib.request.urlopen(del_req, timeout=10):
-                    print(f"[notes_generation] Quota cleanup: deleted Storage file for note '{note_id}'.")
-            except Exception as e:
-                print(f"[notes_generation] Storage delete warning ({note_id}): {e}")
+        # 1. Delete from Supabase Storage (new path or old public-URL rows)
+        storage_path = docx_storage_path(row.get("docx_filepath"))
+        if storage_path and delete_docx(storage_path):
+            print(f"[notes_generation] Quota cleanup: deleted Storage file for note '{note_id}'.")
 
         # 2. Delete from generated_notes table
         _supabase_delete("generated_notes", {"note_id": f"eq.{note_id}"})
@@ -1422,23 +1601,13 @@ def generate_notes_for_session(session_id: str, user_id: str = "default_user", s
 
         # --- Stage D: Build .docx ---
         print("[notes_generation] Building .docx document...")
-        docx_buf = _build_docx(markdown_text, image_map)
-        docx_bytes = docx_buf.read()
+        docx_bytes = _build_docx(markdown_text, image_map).read()
 
-        # Save a local copy (safe path resolution: Desktop -> Documents -> temp)
-        out_dir = Path.home() / "Desktop"
-        if not out_dir.exists():
-            out_dir = Path.home() / "Documents"
-        if not out_dir.exists():
-            out_dir = Path(__file__).resolve().parent / "generated_notes_docs"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        docx_path = str(out_dir / f"{session_id}_notes.docx")
-        with open(docx_path, "wb") as f:
-            f.write(docx_bytes)
-        print(f"[notes_generation] .docx saved locally: {docx_path}")
-
-        # --- Stage E: Upload to Supabase Storage ---
-        docx_url = _upload_docx_to_supabase(docx_bytes, session_id, user_id)
+        # --- Stage E: Upload to Supabase Storage (the only copy; nothing on disk) ---
+        # docx_filepath always gets the object path: if this upload fails, the first
+        # download rebuilds the file from markdown_content and uploads it then.
+        storage_path = _docx_object_path(user_id, session_id, markdown_text)
+        uploaded = upload_docx(docx_bytes, storage_path)
 
         # --- Save record to generated_notes table ---
         session_title = session.get("title", "Lecture Notes")
@@ -1448,16 +1617,10 @@ def generate_notes_for_session(session_id: str, user_id: str = "default_user", s
             "user_id": user_id,
             "title": session_title,
             "markdown_content": markdown_text,
-            "docx_filepath": docx_url or docx_path
+            "docx_filepath": storage_path,
         }
         _supabase_post("generated_notes", note_record)
         _local_generated_notes[session_id] = note_record
-        try:
-            json_path = str(out_dir / f"{session_id}_notes.json")
-            with open(json_path, "w", encoding="utf-8") as f:
-                json.dump(note_record, f, indent=2)
-        except Exception:
-            pass
 
         # --- Update session status (best-effort — only updates 'status') ---
         supa_url, supa_key = _get_supabase_config()
@@ -1484,8 +1647,11 @@ def generate_notes_for_session(session_id: str, user_id: str = "default_user", s
             "note_id": note_id,
             "title": session_title,
             "markdown_content": markdown_text,
-            "docx_path": docx_path,
-            "docx_url": docx_url,
+            # download link: GET /api/v1/notes/{session_id}/docx-link (signed, short-lived)
+            "docx_storage_path": storage_path,
+            "docx_uploaded": uploaded,
+            "docx_path": None,  # no local file any more (kept for older app versions)
+            "docx_url": None,
             "token_usage": token_usage,
             "message": f"Notes generated successfully in {elapsed:.1f}s."
         }

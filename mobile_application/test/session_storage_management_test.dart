@@ -186,52 +186,43 @@ void main() {
   });
 
   group('Scenario 2: Document Has NOT Been Generated (Save & Resume Sessions)', () {
-    test('Enforces maximum 2 unfinished sessions quota', () {
-      expect(DemoData.maxUnfinishedSessions, 2);
+    // The quota is DemoData.maxUnfinishedSessions (same value as the backend's
+    // MAX_UNFINISHED_SESSIONS); the tests fill it up instead of assuming a number.
+    final quota = DemoData.maxUnfinishedSessions;
+
+    SavedInput addDraft(int n) => DemoData.addSessionInput(
+          sessionId: 'sess_draft_$n',
+          title: 'Draft Lecture $n',
+          audioTranscripts: ['[00:00] Draft line $n'],
+          capturedImages: [],
+          audioDuration: '00:05',
+        );
+
+    test('Enforces the maximum unfinished sessions quota', () {
+      expect(quota, greaterThan(1));
       expect(DemoData.unfinishedSessionCount, 0);
       expect(DemoData.canAddUnfinishedSession, isTrue);
 
-      // Save 1st unfinished session
-      DemoData.addSessionInput(
-        sessionId: 'sess_draft_1',
-        title: 'Draft Lecture 1',
-        audioTranscripts: ['[00:00] First draft line'],
-        capturedImages: [],
-        audioDuration: '00:05',
-      );
-      expect(DemoData.unfinishedSessionCount, 1);
-      expect(DemoData.canAddUnfinishedSession, isTrue);
+      // every session below the quota is allowed
+      for (var n = 1; n < quota; n++) {
+        addDraft(n);
+        expect(DemoData.unfinishedSessionCount, n);
+        expect(DemoData.canAddUnfinishedSession, isTrue);
+      }
 
-      // Save 2nd unfinished session
-      DemoData.addSessionInput(
-        sessionId: 'sess_draft_2',
-        title: 'Draft Lecture 2',
-        audioTranscripts: ['[00:00] Second draft line'],
-        capturedImages: [],
-        audioDuration: '00:08',
-      );
-      expect(DemoData.unfinishedSessionCount, 2);
+      // the last free slot fills the quota
+      addDraft(quota);
+      expect(DemoData.unfinishedSessionCount, quota);
 
-      // 3rd unfinished session must be blocked
+      // one more unfinished session must be blocked
       expect(DemoData.canAddUnfinishedSession, isFalse);
     });
 
     test('Reopening and editing an existing session updates in-place without exceeding quota', () {
-      // Populate 2 unfinished sessions (quota full)
-      DemoData.addSessionInput(
-        sessionId: 'sess_draft_1',
-        title: 'Draft Lecture 1',
-        audioTranscripts: ['[00:00] Line 1'],
-        capturedImages: [],
-        audioDuration: '00:05',
-      );
-      DemoData.addSessionInput(
-        sessionId: 'sess_draft_2',
-        title: 'Draft Lecture 2',
-        audioTranscripts: ['[00:00] Line 1'],
-        capturedImages: [],
-        audioDuration: '00:05',
-      );
+      // Fill the quota
+      for (var n = 1; n <= quota; n++) {
+        addDraft(n);
+      }
       expect(DemoData.canAddUnfinishedSession, isFalse);
 
       // Reopening and saving updates to 'sess_draft_1'
@@ -252,37 +243,27 @@ void main() {
       );
 
       // Must update existing session in-place, NOT create duplicate
-      expect(DemoData.savedInputs.length, 2);
+      expect(DemoData.savedInputs.length, quota);
       expect(updated.title, 'Draft Lecture 1 - Edited & Continued');
       expect(updated.audioTranscripts.length, 2);
       expect(updated.capturedImages.length, 1);
       expect(updated.audioDuration, '00:20');
-      expect(DemoData.unfinishedSessionCount, 2);
+      expect(DemoData.unfinishedSessionCount, quota);
     });
 
     test('Generating notes for an unfinished session frees up a quota slot', () {
-      final s1 = DemoData.addSessionInput(
-        sessionId: 'sess_draft_1',
-        title: 'Draft 1',
-        audioTranscripts: ['[00:00] Text'],
-        capturedImages: [],
-        audioDuration: '00:05',
-      );
-      DemoData.addSessionInput(
-        sessionId: 'sess_draft_2',
-        title: 'Draft 2',
-        audioTranscripts: ['[00:00] Text'],
-        capturedImages: [],
-        audioDuration: '00:05',
-      );
+      final s1 = addDraft(1);
+      for (var n = 2; n <= quota; n++) {
+        addDraft(n);
+      }
       expect(DemoData.canAddUnfinishedSession, isFalse);
 
       // Generate notes for s1
       DemoData.generateNotesForInput(s1);
       expect(s1.notesGenerated, isTrue);
 
-      // Unfinished session count drops to 1, freeing a slot!
-      expect(DemoData.unfinishedSessionCount, 1);
+      // Unfinished session count drops by one, freeing a slot!
+      expect(DemoData.unfinishedSessionCount, quota - 1);
       expect(DemoData.canAddUnfinishedSession, isTrue);
     });
   });
